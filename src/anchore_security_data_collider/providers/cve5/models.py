@@ -11,6 +11,7 @@ class CNAEnrichmentFragment:
     tags: list[str] | None = None
     rejected_reasons: list[Any] | None = None
     replaced_by: list[Any] | None = None
+    x_anchore: dict | None = None
 
     @classmethod
     def from_json(cls, json: Any) -> CNAEnrichmentFragment:
@@ -22,6 +23,7 @@ class CNAEnrichmentFragment:
             tags = json.get("tags"),
             rejected_reasons = json.get("rejectedReasons"),
             replaced_by = json.get("replacedBy"),
+            x_anchore = json.get("x_anchore"),
         )
 
     def to_json(self) -> Any:
@@ -47,5 +49,8 @@ class CNAEnrichmentFragment:
 
         if self.replaced_by:
             json["replacedBy"] = self.replaced_by
+
+        if self.x_anchore:
+            json["x_anchore"] = self.x_anchore
 
         return json

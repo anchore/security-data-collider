@@ -6,35 +6,75 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from glob import iglob
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from anchore_security_data_collider.deployment import DeploymentEnvironment
 from anchore_security_data_collider.providers.cve5.enriched.adp import ANCHORE_ADP
 from anchore_security_data_collider.providers.cve5.enriched.config import EnrichedDatasetConfig
 from anchore_security_data_collider.providers.cve5.enriched.cpe import construct_cpe_applicability_statement
+from anchore_security_data_collider.providers.cve5.enriched.vuln_index_spec_file import VulnIndexSpecFileEnvelope
 from anchore_security_data_collider.providers.cve5.identifier import CVEIdentifier, parse_identifier
 from anchore_security_data_collider.providers.cve5.models import CNAEnrichmentFragment
 from anchore_security_data_collider.utils import timer
+
+if TYPE_CHECKING:
+    from anchore_security_data_collider.identifiers.store import SecurityIdentifiersStore
 
 
 @dataclass(frozen=True, slots=True)
 class RendererConfig(EnrichedDatasetConfig):
     control_repo_root: str
     snapshot_repo_root: str
+    vuln_index_spec_files_repo_root: str
     results_directory: str
 
 class Renderer:
-    def __init__(self, config: RendererConfig):
+    def __init__(self, config: RendererConfig, security_identifiers: SecurityIdentifiersStore):
         self._logger = logging.getLogger("cve5-enriched-renderer")
         self._config = config
         self._enriched_data_path = os.path.join(self._config.enriched_repo_root, "data")
         self._control_data_path = os.path.join(self._config.control_repo_root, "data")
         self._snapshot_data_path = os.path.join(self._config.snapshot_repo_root, "data")
         self._results_data_path = os.path.join(self._config.results_directory, "data")
+        self._security_identifiers = security_identifiers
 
     def _ready(self) -> bool:
-        return os.path.exists(self._enriched_data_path) and os.path.exists(self._control_data_path) and os.path.exists(self._snapshot_data_path)
+        return (
+            os.path.exists(self._enriched_data_path)
+            and os.path.exists(self._control_data_path)
+            and os.path.exists(self._snapshot_data_path)
+            and self._security_identifiers.ready()
+        )
+
+    def _fetch_unreconciled_spec_file_fragment(self, cve_id: str) -> CNAEnrichmentFragment | None:
+        anchore_id = self._security_identifiers.lookup(cve_id)
+        if not anchore_id:
+            return None
+
+        # TODO: check if we have a spec file for the given id and whether or not it
+        # has been reconciled.  If it has not we need to render a new anchoreadp entry from
+        # the spec file that will replace any existing entry
+        try:
+            envelope = VulnIndexSpecFileEnvelope(anchore_id=anchore_id, repo_root=self._config.vuln_index_spec_files_repo_root)
+        except FileNotFoundError:
+            return None
+
+        if envelope and not envelope.spec.curator.get("anchore_cve5_enriched_import_date"):
+            fragment = envelope.to_cve_container_fragment(cve_id)
+            if fragment:
+                return CNAEnrichmentFragment.from_json(envelope.to_cve_container_fragment(cve_id))
+
+        return None
 
     def _fetch_enriched_fragment(self, identifier: CVEIdentifier) -> Any:
+        # TODO: Until all existing spec files have been imported to the new dataset, we must
+        # consider the existing anchore-vulnerability-index-spec-files and allow them to
+        # override this if not yet marked as reconciled to the cve5-enriched dataset
+        fragment = self._fetch_unreconciled_spec_file_fragment(str(identifier))
+        if fragment:
+            self._logger.debug(f"CVE5 enrichment record for {identifier!s} has been overridden by unreconciled vulnerability-index-spec-file")
+            return fragment
+
         path = identifier.filename(self._enriched_data_path, "json")
         if not os.path.exists(path):
             return None
@@ -62,7 +102,7 @@ class Renderer:
 
         return CNAEnrichmentFragment.from_json(cna)
 
-    def _construct_anchore_adp_section(self, control: CNAEnrichmentFragment, enriched: CNAEnrichmentFragment) -> dict:
+    def _construct_anchore_adp_section(self, control: CNAEnrichmentFragment, enriched: CNAEnrichmentFragment) -> dict:  # noqa: C901
         anchore = CNAEnrichmentFragment()
 
         cpe_applicability = None
@@ -87,6 +127,9 @@ class Renderer:
 
         if control.replaced_by != enriched.replaced_by:
             anchore.replaced_by = enriched.replaced_by
+
+        if enriched.x_anchore:
+            anchore.x_anchore = enriched.x_anchore
 
         anchore_adp = anchore.to_json()
         if cpe_applicability:
@@ -135,6 +178,10 @@ class Renderer:
             shutil.rmtree(self._results_data_path)
 
     def render(self):
+        # TODO: eventually move from using development env here, but currently this dataset is only published to dev
+        # Needs to be moved to the same S3 bucket as this rendered dataset.
+        self._security_identifiers.fetch(environment=DeploymentEnvironment.DEVELOPMENT)
+
         if not self._ready():
             raise ValueError("Input data is not ready")
 
