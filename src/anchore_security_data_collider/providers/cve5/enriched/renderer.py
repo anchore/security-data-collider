@@ -2,10 +2,11 @@ import json
 import logging
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from glob import iglob
+from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 from anchore_security_data_collider.deployment import DeploymentEnvironment
@@ -15,9 +16,12 @@ from anchore_security_data_collider.providers.cve5.enriched.cpe import construct
 from anchore_security_data_collider.providers.cve5.enriched.vuln_index_spec_file import VulnIndexSpecFileEnvelope
 from anchore_security_data_collider.providers.cve5.identifier import CVEIdentifier, parse_identifier
 from anchore_security_data_collider.providers.cve5.models import CNAEnrichmentFragment
-from anchore_security_data_collider.utils import timer
+from anchore_security_data_collider.utils import git_last_modification_date, timer
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from datetime import datetime
+
     from anchore_security_data_collider.identifiers.store import SecurityIdentifiersStore
 
 
@@ -46,10 +50,10 @@ class Renderer:
             and self._security_identifiers.ready()
         )
 
-    def _fetch_unreconciled_spec_file_fragment(self, cve_id: str) -> CNAEnrichmentFragment | None:
+    def _fetch_unreconciled_spec_file_fragment(self, cve_id: str) -> tuple[CNAEnrichmentFragment | None, datetime | None]:
         anchore_id = self._security_identifiers.lookup(cve_id)
         if not anchore_id:
-            return None
+            return None, None
 
         # TODO: check if we have a spec file for the given id and whether or not it
         # has been reconciled.  If it has not we need to render a new anchoreadp entry from
@@ -57,27 +61,27 @@ class Renderer:
         try:
             envelope = VulnIndexSpecFileEnvelope(anchore_id=anchore_id, repo_root=self._config.vuln_index_spec_files_repo_root)
         except FileNotFoundError:
-            return None
+            return None, None
 
         if envelope and not envelope.spec.curator.get("anchore_cve5_enriched_import_date"):
             fragment = envelope.to_cve_container_fragment(cve_id)
             if fragment:
-                return CNAEnrichmentFragment.from_json(envelope.to_cve_container_fragment(cve_id))
+                return CNAEnrichmentFragment.from_json(envelope.to_cve_container_fragment(cve_id)), envelope.modified
 
-        return None
+        return None, None
 
-    def _fetch_enriched_fragment(self, identifier: CVEIdentifier) -> Any:
+    def _fetch_enriched_fragment(self, identifier: CVEIdentifier) -> tuple[CNAEnrichmentFragment | None, datetime | None]:
         # TODO: Until all existing spec files have been imported to the new dataset, we must
         # consider the existing anchore-vulnerability-index-spec-files and allow them to
         # override this if not yet marked as reconciled to the cve5-enriched dataset
-        fragment = self._fetch_unreconciled_spec_file_fragment(str(identifier))
+        fragment, modified = self._fetch_unreconciled_spec_file_fragment(str(identifier))
         if fragment:
             self._logger.debug(f"CVE5 enrichment record for {identifier!s} has been overridden by unreconciled vulnerability-index-spec-file")
-            return fragment
+            return fragment, modified
 
         path = identifier.filename(self._enriched_data_path, "json")
         if not os.path.exists(path):
-            return None
+            return None, None
 
         with open(path) as f:
             data = json.load(f)
@@ -86,9 +90,10 @@ class Renderer:
         if not cna:
             return None
 
-        return CNAEnrichmentFragment.from_json(cna)
+        # Don't calculate modification date here as it is expensive and may go unused
+        return CNAEnrichmentFragment.from_json(cna), None
 
-    def _fetch_control_fragment(self, identifier: CVEIdentifier) -> Any:
+    def _fetch_control_fragment(self, identifier: CVEIdentifier) -> CNAEnrichmentFragment | None:
         path = identifier.filename(self._control_data_path, "json")
         if not os.path.exists(path):
             return None
@@ -102,7 +107,13 @@ class Renderer:
 
         return CNAEnrichmentFragment.from_json(cna)
 
-    def _construct_anchore_adp_section(self, control: CNAEnrichmentFragment, enriched: CNAEnrichmentFragment) -> dict:  # noqa: C901
+    def _construct_anchore_adp_section(  # noqa: C901
+        self,
+        control: CNAEnrichmentFragment,
+        enriched: CNAEnrichmentFragment,
+        identifier: CVEIdentifier,
+        modified: datetime,
+    ) -> dict:
         anchore = CNAEnrichmentFragment()
 
         cpe_applicability = None
@@ -136,8 +147,12 @@ class Renderer:
             anchore_adp["cpeApplicability"] = cpe_applicability
 
         if anchore_adp:
+            if not modified:
+                path = identifier.filename(self._enriched_data_path, "json")
+                modified = git_last_modification_date(self._config.enriched_repo_root, os.path.relpath(path, self._config.enriched_repo_root))
+
             anchore_adp["providerMetadata"] = deepcopy(ANCHORE_ADP)
-            anchore_adp["providerMetadata"]["dateUpdated"] = datetime.now(tz=UTC).isoformat().replace("+00:00", "Z")
+            anchore_adp["providerMetadata"]["dateUpdated"] = modified.isoformat().replace("+00:00", "Z")
             return anchore_adp
 
         return None
@@ -154,12 +169,12 @@ class Renderer:
 
             rendered = deepcopy(upstream_snapshot)
             control = self._fetch_control_fragment(parsed_cve_id)
-            enriched = self._fetch_enriched_fragment(parsed_cve_id)
+            enriched, modified = self._fetch_enriched_fragment(parsed_cve_id)
 
             if not control or not enriched or control == enriched:
                 pass
             else:
-                anchore_adp = self._construct_anchore_adp_section(control, enriched)
+                anchore_adp = self._construct_anchore_adp_section(control, enriched, parsed_cve_id, modified)
                 if anchore_adp:
                     if "adp" in rendered["containers"]:
                         rendered["containers"]["adp"].append(anchore_adp)
@@ -177,6 +192,19 @@ class Renderer:
         else:
             shutil.rmtree(self._results_data_path)
 
+    def _render_file(self, file: str):
+        self._logger.trace(f"start rendering {file}")
+        parsed_cve_id, rendered = self._render_from_upstream_snapshot_file(file)
+        output_path = parsed_cve_id.filename(self._results_data_path, "json")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        with open(output_path, "w") as f:
+            json.dump(rendered, f, ensure_ascii=False, indent=2, sort_keys=True)
+        self._logger.trace(f"finish rendering {file}")
+
+    def _render_file_batch(self, files: Iterable[str]):
+        for file in files:
+            self._render_file(file)
+
     def render(self):
         # TODO: eventually move from using development env here, but currently this dataset is only published to dev
         # Needs to be moved to the same S3 bucket as this rendered dataset.
@@ -187,13 +215,8 @@ class Renderer:
 
         self._prepare_results_directory()
 
-        with timer("rendering Anchore enriched CVE5 files"):
-            for file in iglob(os.path.join(self._snapshot_data_path, "**/CVE-*.json"), recursive=True):
-                self._logger.trace(f"start rendering {file}")
-                parsed_cve_id, rendered = self._render_from_upstream_snapshot_file(file)
-                output_path = parsed_cve_id.filename(self._results_data_path, "json")
-                os.makedirs(os.path.dirname(output_path), exist_ok=True)
-                with open(output_path, "w") as f:
-                    json.dump(rendered, f, ensure_ascii=False, indent=2, sort_keys=True)
-                self._logger.trace(f"finish rendering {file}")
+        with timer("rendering Anchore enriched CVE5 files"), ThreadPoolExecutor() as executor:
+            for files in batched(iglob(os.path.join(self._snapshot_data_path, "**/CVE-*.json"), recursive=True), n=50, strict=False):
+                executor.submit(self._render_file_batch, files)
 
+        executor.shutdown(wait=True, cancel_futures=False)

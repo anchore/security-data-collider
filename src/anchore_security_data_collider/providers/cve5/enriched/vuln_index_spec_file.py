@@ -9,8 +9,11 @@ from urllib.parse import quote
 from packaging.utils import canonicalize_name
 
 from anchore_security_data_collider.identifiers.anchore_id import parse as parse_anchore_id
+from anchore_security_data_collider.utils import git_last_modification_date
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from anchore_security_data_collider.identifiers.anchore_id import AnchoreId
 
 def _construct_cpe(cpe: dict[str, str]) -> str:
@@ -49,7 +52,9 @@ class VulnIndexSpecFileEnvelope:
 
         self._anchore_id = anchore_id
         self._repo_root = repo_root
+        self._spec_file_path = self._anchore_id.filename(root=os.path.join(self._repo_root, "data"))
         self._spec: VulnIndexSpec = None
+        self._modified = None
         self.__load__()
 
     @property
@@ -59,6 +64,16 @@ class VulnIndexSpecFileEnvelope:
     @property
     def spec(self) -> VulnIndexSpec:
         return self._spec
+
+    @property
+    def modified(self) -> datetime:
+        """
+        Only calculate this when actually requested since it can be a rather time-consuming operation
+        to fetch the last git commit date for a specific path
+        """
+        if self._modified is None:
+             self._modified = git_last_modification_date(self._repo_root, os.path.relpath(self._spec_file_path, self._repo_root))
+        return self._modified
 
     def __load__(self):
         spec_file_path = self._anchore_id.filename(root=os.path.join(self._repo_root, "data"))
