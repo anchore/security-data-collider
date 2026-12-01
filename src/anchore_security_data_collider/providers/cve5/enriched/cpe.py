@@ -1,11 +1,10 @@
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from cpe import CPE
 from cpe.comp.cpecomp2_3_fs import CPEComponent2_3_FS
 
-if TYPE_CHECKING:
-    from anchore_security_data_collider.providers.cve5.models import CNAEnrichmentFragment
+from anchore_security_data_collider.providers.cve5.models import CNAEnrichmentFragment
 
 platform_to_cpe_lookup = {
     "android": "cpe:2.3:o:google:android:-:*:*:*:*:*:*:*",
@@ -23,14 +22,16 @@ excluded_version_schemes = ["date", "git"]
 # TODO: this was essentially a copy/paste of the existing logic from
 # https://github.com/anchore/nvd-data-overrides/blob/main/scripts/generate.py and should likely be
 # re-evaluated eventually.
-def construct_cpe_applicability_statement(cna: CNAEnrichmentFragment) -> Any:  # noqa: C901, PLR0912, PLR0915
-    if not cna.affected:
+def construct_cpe_applicability_statement(fragment: dict | CNAEnrichmentFragment) -> Any:  # noqa: C901, PLR0912, PLR0915
+    affected_entries = fragment.affected if isinstance(fragment, CNAEnrichmentFragment) else fragment.get("affected")
+
+    if not affected_entries:
         return None
 
     cpe_applicability = []
     encountered_configs = set()
 
-    for affected in cna.affected:
+    for affected in affected_entries:
         cpes = affected.get("cpes")
         if not cpes:
             continue
