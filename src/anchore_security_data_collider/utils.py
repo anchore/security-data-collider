@@ -3,6 +3,7 @@ import shlex
 import subprocess
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,3 +36,15 @@ def timer(message: str, logger: logging.Logger | None = None) -> Iterator[None]:
     finally:
         elapsed_time = time.time() - start_time
         logger.info(f"{message} took {elapsed_time:.2f} seconds")
+
+def git_last_modification_date(repo_root: str, path: str) -> datetime | None:
+    """
+    Get the last time a file was modified in git or else return the current date
+    """
+    try:
+        modified_date = execute_command(f'git --no-pager log -1 --pretty="format:%cI" -- {path}', cwd=repo_root)
+        return datetime.fromisoformat(modified_date).astimezone(UTC)
+    except Exception as e:
+        logging.warning(e)
+
+    return datetime.now(tz=UTC)
