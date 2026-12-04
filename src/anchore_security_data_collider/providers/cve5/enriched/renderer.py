@@ -63,10 +63,15 @@ class Renderer:
         except FileNotFoundError:
             return None, None
 
-        if envelope and not envelope.spec.curator.get("anchore_cve5_enriched_import_date"):
-            fragment = envelope.to_cve_container_fragment(cve_id)
-            if fragment:
-                return CNAEnrichmentFragment.from_json(envelope.to_cve_container_fragment(cve_id)), envelope.modified
+        if envelope:
+            if envelope.spec.curator.get("needs_review", False):
+                self._logger.debug(f"skipping vulnerability-index-spec-file {anchore_id!s} for {cve_id} as it is marked for review")
+                return None, None
+
+            if envelope.spec.curator.get("anchore_cve5_enriched_import_date"):
+                fragment = envelope.to_cve_container_fragment(cve_id)
+                if fragment:
+                    return CNAEnrichmentFragment.from_json(envelope.to_cve_container_fragment(cve_id)), envelope.modified
 
         return None, None
 
