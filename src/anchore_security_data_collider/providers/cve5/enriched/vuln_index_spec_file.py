@@ -762,6 +762,9 @@ class VulnIndexSpecFileEnvelope:
 
             ordered = []
             for ref in sorted(existing.values(), key=lambda r: r.index):
+                if "tags" in ref.value and len(ref.value["tags"]) == 0:
+                    del ref.value["tags"]
+
                 ordered.append(ref.value)
 
             fragment["references"] = ordered
