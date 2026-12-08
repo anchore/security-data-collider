@@ -68,7 +68,7 @@ class Renderer:
                 self._logger.debug(f"skipping vulnerability-index-spec-file {anchore_id!s} for {cve_id} as it is marked for review")
                 return None, None
 
-            if envelope.spec.curator.get("anchore_cve5_enriched_import_date"):
+            if not envelope.spec.curator.get("anchore_cve5_enriched_import_date"):
                 fragment = envelope.to_cve_container_fragment(cve_id)
                 if fragment:
                     return CNAEnrichmentFragment.from_json(envelope.to_cve_container_fragment(cve_id)), envelope.modified
@@ -86,14 +86,14 @@ class Renderer:
 
         path = identifier.filename(self._enriched_data_path, "json")
         if not os.path.exists(path):
-            return None, None, None
+            return None, None
 
         with open(path) as f:
             data = json.load(f)
 
         cna = data.get("containers", {}).get("cna")
         if not cna:
-            return None, None, None
+            return None, None
 
         if preliminary:
             if "x_anchore" not in cna:
