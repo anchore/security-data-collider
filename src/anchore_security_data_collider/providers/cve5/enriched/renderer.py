@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import shutil
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
 from glob import iglob
@@ -75,7 +75,7 @@ class Renderer:
 
         return None, None
 
-    def _fetch_enriched_fragment(self, identifier: CVEIdentifier) -> tuple[CNAEnrichmentFragment | None, datetime | None]:
+    def _fetch_enriched_fragment(self, identifier: CVEIdentifier, preliminary: bool) -> tuple[CNAEnrichmentFragment | None, datetime | None]:
         # TODO: Until all existing spec files have been imported to the new dataset, we must
         # consider the existing anchore-vulnerability-index-spec-files and allow them to
         # override this if not yet marked as reconciled to the cve5-enriched dataset
@@ -86,14 +86,26 @@ class Renderer:
 
         path = identifier.filename(self._enriched_data_path, "json")
         if not os.path.exists(path):
-            return None, None
+            return None, None, None
 
         with open(path) as f:
             data = json.load(f)
 
         cna = data.get("containers", {}).get("cna")
         if not cna:
-            return None
+            return None, None, None
+
+        if preliminary:
+            if "x_anchore" not in cna:
+                cna["x_anchore"] = {}
+
+            cna["x_anchore"]["preliminary"] = True
+
+            if "tags" not in cna:
+                cna["tags"] = []
+
+            if "x_anchore_preliminary" not in cna["tags"]:
+                cna["tags"].append("x_anchore_preliminary")
 
         # Don't calculate modification date here as it is expensive and may go unused
         return CNAEnrichmentFragment.from_json(cna), None
@@ -114,34 +126,35 @@ class Renderer:
 
     def _construct_anchore_adp_section(  # noqa: C901
         self,
-        control: CNAEnrichmentFragment,
+        control: CNAEnrichmentFragment | None,
         enriched: CNAEnrichmentFragment,
         identifier: CVEIdentifier,
         modified: datetime,
+        preliminary: bool,
     ) -> dict:
         anchore = CNAEnrichmentFragment()
 
         cpe_applicability = None
-        if control.affected != enriched.affected:
+        if preliminary or control.affected != enriched.affected:
             anchore.affected = enriched.affected
             cpe_applicability = construct_cpe_applicability_statement(anchore)
 
-        if control.title != enriched.title:
+        if preliminary or control.title != enriched.title:
             anchore.title = enriched.title
 
-        if control.descriptions != enriched.descriptions:
+        if preliminary or control.descriptions != enriched.descriptions:
             anchore.descriptions = enriched.descriptions
 
-        if control.references != enriched.references:
+        if preliminary or control.references != enriched.references:
             anchore.references = enriched.references
 
-        if control.tags != enriched.tags:
+        if preliminary or control.tags != enriched.tags:
             anchore.tags = enriched.tags
 
-        if control.rejected_reasons != enriched.rejected_reasons:
+        if preliminary or control.rejected_reasons != enriched.rejected_reasons:
             anchore.rejected_reasons = enriched.rejected_reasons
 
-        if control.replaced_by != enriched.replaced_by:
+        if preliminary or control.replaced_by != enriched.replaced_by:
             anchore.replaced_by = enriched.replaced_by
 
         if enriched.x_anchore:
@@ -162,6 +175,44 @@ class Renderer:
 
         return None
 
+    def _render(self, cve_id: CVEIdentifier, current: Any, preliminary: bool = False) -> Any:
+        rendered = deepcopy(current)
+        control = self._fetch_control_fragment(cve_id)
+        enriched, modified = self._fetch_enriched_fragment(cve_id, preliminary)
+
+        if (not preliminary and not control) or not enriched or control == enriched:
+            pass
+        else:
+            anchore_adp = self._construct_anchore_adp_section(control, enriched, cve_id, modified, preliminary)
+            if anchore_adp:
+                if "adp" in rendered["containers"]:
+                    rendered["containers"]["adp"].append(anchore_adp)
+                else:
+                    rendered["containers"]["adp"] = [anchore_adp]
+
+        return rendered
+
+    def _render_preliminary_data(self, enriched_file_path: str) -> tuple[CVEIdentifier, Any]:
+        try:
+            with open(enriched_file_path) as f:
+                enriched = json.load(f)
+
+            cve_metadata = enriched.get("cveMetadata")
+            if not cve_metadata:
+                raise ValueError(f"Unable to extract valid cve identifier from {enriched_file_path}")
+
+            cve_id = cve_metadata.get("cveId")
+            parsed_cve_id = parse_identifier(cve_id)
+            if not parsed_cve_id:
+                raise ValueError(f"Unable to extract valid cve identifier from {enriched_file_path}")
+
+            preliminary_record = {"cveMetadata": cve_metadata, "containers": {"adp": []}}
+            rendered = self._render(cve_id=parsed_cve_id, current=preliminary_record, preliminary=True)
+            return parsed_cve_id, rendered
+        except Exception as ex:
+            self._logger.error(f"unable to render preliminary CVE5 document for {enriched_file_path}")
+            raise ex
+
     def _render_from_upstream_snapshot_file(self, upstream_snapshot_file_path: str) -> tuple[CVEIdentifier, Any]:
         try:
             with open(upstream_snapshot_file_path) as f:
@@ -172,20 +223,7 @@ class Renderer:
             if not parsed_cve_id:
                 raise ValueError(f"Unable to extract valid cve identifier from {upstream_snapshot_file_path}")
 
-            rendered = deepcopy(upstream_snapshot)
-            control = self._fetch_control_fragment(parsed_cve_id)
-            enriched, modified = self._fetch_enriched_fragment(parsed_cve_id)
-
-            if not control or not enriched or control == enriched:
-                pass
-            else:
-                anchore_adp = self._construct_anchore_adp_section(control, enriched, parsed_cve_id, modified)
-                if anchore_adp:
-                    if "adp" in rendered["containers"]:
-                        rendered["containers"]["adp"].append(anchore_adp)
-                    else:
-                        rendered["containers"]["adp"] = [anchore_adp]
-
+            rendered = self._render(cve_id=parsed_cve_id, current=upstream_snapshot, preliminary=False)
             return parsed_cve_id, rendered
         except Exception as ex:
             self._logger.error(f"unable to render CVE5 document for {upstream_snapshot_file_path}")
@@ -197,18 +235,34 @@ class Renderer:
         else:
             shutil.rmtree(self._results_data_path)
 
-    def _render_file(self, file: str):
+    def _render_file(self, file: str) -> CVEIdentifier:
         self._logger.trace(f"start rendering {file}")
         parsed_cve_id, rendered = self._render_from_upstream_snapshot_file(file)
         output_path = parsed_cve_id.filename(self._results_data_path, "json")
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, "w") as f:
             json.dump(rendered, f, ensure_ascii=False, indent=2, sort_keys=True)
-        self._logger.trace(f"finish rendering {file}")
 
-    def _render_file_batch(self, files: Iterable[str]):
+        self._logger.trace(f"finish rendering {file}")
+        return parsed_cve_id
+
+    def _render_file_batch(self, files: Iterable[str]) -> list[CVEIdentifier]:
+        ids = []
         for file in files:
-            self._render_file(file)
+            ids.append(self._render_file(file))
+
+        return ids
+
+    def _render_preliminary_file(self, file: str) -> CVEIdentifier:
+        self._logger.trace(f"start rendering preliminary record for {file}")
+        parsed_cve_id, rendered = self._render_preliminary_data(file)
+        output_path = parsed_cve_id.filename(self._results_data_path, "json")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        with open(output_path, "w") as f:
+            json.dump(rendered, f, ensure_ascii=False, indent=2, sort_keys=True)
+
+        self._logger.trace(f"finish rendering preliminary record {file}")
+        return parsed_cve_id
 
     def render(self):
         # TODO: eventually move from using development env here, but currently this dataset is only published to dev
@@ -220,8 +274,23 @@ class Renderer:
 
         self._prepare_results_directory()
 
-        with timer("rendering Anchore enriched CVE5 files"), ThreadPoolExecutor() as executor:
-            for files in batched(iglob(os.path.join(self._snapshot_data_path, "**/CVE-*.json"), recursive=True), n=50, strict=False):
-                executor.submit(self._render_file_batch, files)
+        tasks = []
+        processed: set[str] = set()
+        with timer("rendering Anchore enriched CVE5 files from upstream snapshots"), ThreadPoolExecutor() as executor:
+            for files in batched(iglob(os.path.join(self._snapshot_data_path, "**/CVE-*.json"), recursive=True), n=1000, strict=False):
+                tasks.append(executor.submit(self._render_file_batch, files))
+
+            for t in as_completed(tasks):
+                # retrieve the result
+                for cve_id in t.result():
+                    processed.add(str(cve_id))
 
         executor.shutdown(wait=True, cancel_futures=False)
+
+        # Don't bother with the complexity of concurrency here since there will be very few (if any)
+        # preliminary CVE records over time
+        with timer("rendering preliminary Anchore enriched CVE5 files"):
+            for file in iglob(os.path.join(self._enriched_data_path, "**/CVE-*.json"), recursive=True):
+                cve_id = os.path.basename(file).replace(".json", "")
+                if cve_id not in processed:
+                    self._render_preliminary_file(file)
