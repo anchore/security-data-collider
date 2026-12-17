@@ -62,13 +62,13 @@ def git_remote_origin_url(repo_root: str, remote: str = "origin") -> str:
     if not remote:
         remote = "origin"
 
-    return execute_command(f"git remote get-url {remote}", cwd=repo_root)
+    return execute_command(f"git remote get-url {remote}", cwd=repo_root).strip()
 
 def git_current_commit_digest(repo_root: str) -> str:
     """
     Get the current commit digest for a git repo
     """
-    return execute_command("git rev-parse HEAD", cwd=repo_root)
+    return execute_command("git rev-parse HEAD", cwd=repo_root).strip()
 
 def get_github_commit_url(repo_root, remote: str = "origin") -> str:
     if not remote:
