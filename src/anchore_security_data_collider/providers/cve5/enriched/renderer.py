@@ -5,6 +5,7 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from glob import iglob
 from itertools import batched
 from typing import TYPE_CHECKING, Any
@@ -16,11 +17,10 @@ from anchore_security_data_collider.providers.cve5.enriched.cpe import construct
 from anchore_security_data_collider.providers.cve5.enriched.vuln_index_spec_file import VulnIndexSpecFileEnvelope
 from anchore_security_data_collider.providers.cve5.identifier import CVEIdentifier, parse_identifier
 from anchore_security_data_collider.providers.cve5.models import CNAEnrichmentFragment
-from anchore_security_data_collider.utils import git_last_modification_date, timer
+from anchore_security_data_collider.utils import generator, get_github_commit_url, git_last_modification_date, timer
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from datetime import datetime
 
     from anchore_security_data_collider.identifiers.store import SecurityIdentifiersStore
 
@@ -264,6 +264,25 @@ class Renderer:
         self._logger.trace(f"finish rendering preliminary record {file}")
         return parsed_cve_id
 
+    def _construct_metadata(self) -> dict:
+        inputs = [
+            get_github_commit_url(self._config.control_repo_root),
+            get_github_commit_url(self._config.enriched_repo_root),
+            get_github_commit_url(self._config.snapshot_repo_root),
+            get_github_commit_url(self._config.vuln_index_spec_files_repo_root),
+        ]
+        return {
+            "generator": generator(),
+            "built": datetime.now(tz=UTC).isoformat().replace("+00:00", "Z"),
+            "inputs": inputs,
+        }
+
+    def _record_metadata(self):
+        metadata = self._construct_metadata()
+        output_path = os.path.join(self._config.results_directory, "metadata.json")
+        with open(output_path, "w") as f:
+            json.dump(metadata, f, ensure_ascii=False, indent=2, sort_keys=True)
+
     def render(self):
         # TODO: eventually move from using development env here, but currently this dataset is only published to dev
         # Needs to be moved to the same S3 bucket as this rendered dataset.
@@ -294,3 +313,5 @@ class Renderer:
                 cve_id = os.path.basename(file).replace(".json", "")
                 if cve_id not in processed:
                     self._render_preliminary_file(file)
+
+        self._record_metadata()
